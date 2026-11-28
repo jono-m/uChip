@@ -17,26 +17,77 @@ from backend.programs import MessageKind  # noqa: E402
 from backend.runner import Runner  # noqa: E402
 from backend.session import new_session  # noqa: E402
 
-EXAMPLE = Path("examples/PluriDrop.uchip")
+SAMPLE_VALVES = ["Inlet", "Outlet", "Waste"]
+SAMPLE_SCRIPT = """from ucscript import *
+
+@display("Close All")
+def CloseAll():
+    for name in ["Inlet", "Outlet", "Waste"]:
+        FindValve(name).Close()
+
+@display
+def Flush():
+    CloseAll()
+    FindValve("Waste").Open()
+    yield WaitForSeconds(2)
+    FindValve("Waste").Close()
+"""
+SAMPLE_TOGGLE_SCRIPT = """from ucscript import *
+
+valve = Parameter(Valve)
+
+@display
+def Toggle():
+    valve.Get().SetOpen(not valve.Get().IsOpen())
+"""
+# A 1x1 PNG, for the chip's image element.
+SAMPLE_PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                           "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+
+
+def _write_sample_chip(directory: str) -> Path:
+    """Saves a small chip project to [directory]: three valves, an image, a script with a "CloseAll" function
+    and a yielding "Flush" function, and two programs of a toggle script. Returns the .uchip path."""
+    d = Path(directory)
+    (d / "Sample.py").write_text(SAMPLE_SCRIPT)
+    (d / "Toggle.py").write_text(SAMPLE_TOGGLE_SCRIPT)
+    (d / "layout.png").write_bytes(SAMPLE_PNG)
+    chip = Chip()
+    for name in SAMPLE_VALVES:
+        chip.add_valve().name = name
+    chip.add_image(d / "layout.png", (100, 100))
+    chip.add_program(chip.import_script(d / "Sample.py"))
+    toggle = chip.import_script(d / "Toggle.py")
+    for valve in chip.valves[:2]:
+        chip.add_program(toggle).parameter_values = {"valve": valve}
+    path = d / "sample.uchip"
+    project_file.save_chip(chip, path)
+    return path
+
+
+def _open_sample_chip(directory: str):
+    """A session with the sample chip open, and its "Sample" program."""
+    session = new_session()
+    session.open_chip(_write_sample_chip(directory))
+    program = next(p for p in session.chip.programs if not p.script.is_builtin() and p.script.path.stem == "Sample")
+    return session, program
 
 
 def test_open_compile_and_round_trip():
-    session = new_session()
-    session.open_chip(EXAMPLE)
-    assert len(session.chip.valves) == 20 and len(session.chip.programs) == 9
-    assert session.chip.images[0].path.exists()
-    runner = Runner(session)
-    runner.ensure_programs_compiled()
-    for compiled in runner.compiled_program_map.values():
-        assert [m.text for m in compiled.messages if m.kind == MessageKind.COMPILE_ERROR] == []
-    assert not session.is_modified()
-
     with tempfile.TemporaryDirectory() as d:
+        session, _ = _open_sample_chip(d)
+        assert len(session.chip.valves) == 3 and len(session.chip.programs) == 3
+        assert session.chip.images[0].path.exists()
+        runner = Runner(session)
+        runner.ensure_programs_compiled()
+        for compiled in runner.compiled_program_map.values():
+            assert [m.text for m in compiled.messages if m.kind == MessageKind.COMPILE_ERROR] == []
+        assert not session.is_modified()
+
         path = Path(d) / "copy.uchip"
         session.save_chip(path)
         reloaded = project_file.load_chip(path)
-    assert project_file.chip_to_json(reloaded, EXAMPLE.parent) == project_file.chip_to_json(session.chip,
-                                                                                            EXAMPLE.parent)
+        assert project_file.chip_to_json(reloaded, Path(d)) == project_file.chip_to_json(session.chip, Path(d))
 
 
 def test_valve_parameter_references_survive_saving():
@@ -50,15 +101,18 @@ def test_valve_parameter_references_survive_saving():
 
 
 def test_script_kinds_survive_saving():
-    chip = Chip()
-    user_script = chip.import_script(Path("examples/Priming.py"))
-    chip.add_program(user_script)
-    chip.add_program(Script(builtin="Pump"))
-    data = project_file.chip_to_json(chip, Path.cwd())
-    assert data["scripts"] == [{"path": "examples/Priming.py"}]
-    assert [p["script"] for p in data["programs"]] == [{"path": "examples/Priming.py"}, {"builtin": "Pump"}]
-    reloaded = project_file.chip_from_json(data, Path.cwd())
-    assert not reloaded.programs[0].script.is_builtin() and reloaded.programs[1].script.is_builtin()
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "scripts").mkdir()
+        (Path(d) / "scripts" / "Sample.py").write_text(SAMPLE_SCRIPT)
+        chip = Chip()
+        user_script = chip.import_script(Path(d) / "scripts" / "Sample.py")
+        chip.add_program(user_script)
+        chip.add_program(Script(builtin="Pump"))
+        data = project_file.chip_to_json(chip, Path(d))
+        assert data["scripts"] == [{"path": "scripts/Sample.py"}]
+        assert [p["script"] for p in data["programs"]] == [{"path": "scripts/Sample.py"}, {"builtin": "Pump"}]
+        reloaded = project_file.chip_from_json(data, Path(d))
+        assert not reloaded.programs[0].script.is_builtin() and reloaded.programs[1].script.is_builtin()
 
 
 def test_modified_tracking():
@@ -81,37 +135,35 @@ def test_duplicate_valve_names():
 
 
 def test_run_program_function():
-    session = new_session()
-    session.open_chip(EXAMPLE)
-    program = next(p for p in session.chip.programs if not p.script.is_builtin() and p.script.path.stem == "PluriDrop")
-    runner = Runner(session)
-    compiled = runner.get_compiled_program(program)
-    compiled.call_function("FullSeal")
-    assert not any(session.rig.get_solenoid(v.solenoid) for v in session.chip.valves)
-    compiled.call_function("Debubble")  # Yields, so it keeps running in the run loop.
-    assert "Debubble" in compiled.running
-    runner.tick()
-    discard = next(v for v in session.chip.valves if v.name == "Discard")
-    assert session.rig.get_solenoid(discard.solenoid)
-    compiled.stop_function("Debubble")
-    assert "Debubble" not in compiled.running
+    with tempfile.TemporaryDirectory() as d:
+        session, program = _open_sample_chip(d)
+        runner = Runner(session)
+        compiled = runner.get_compiled_program(program)
+        compiled.call_function("CloseAll")
+        assert not any(session.rig.get_solenoid(v.solenoid) for v in session.chip.valves)
+        compiled.call_function("Flush")  # Yields, so it keeps running in the run loop.
+        assert "Flush" in compiled.running
+        runner.tick()
+        waste = next(v for v in session.chip.valves if v.name == "Waste")
+        assert session.rig.get_solenoid(waste.solenoid)
+        compiled.stop_function("Flush")
+        assert "Flush" not in compiled.running
 
 
 def test_removed_programs_stop_running():
-    session = new_session()
-    session.open_chip(EXAMPLE)
-    program = next(p for p in session.chip.programs if not p.script.is_builtin() and p.script.path.stem == "PluriDrop")
-    runner = Runner(session)
-    runner.get_compiled_program(program).call_function("Debubble")
-    session.chip.remove_elements([program])
-    runner.tick()
-    assert program not in runner.compiled_program_map
+    with tempfile.TemporaryDirectory() as d:
+        session, program = _open_sample_chip(d)
+        runner = Runner(session)
+        runner.get_compiled_program(program).call_function("Flush")
+        session.chip.remove_elements([program])
+        runner.tick()
+        assert program not in runner.compiled_program_map
 
-    runner.ensure_programs_compiled()
-    assert runner.compiled_program_map
-    session.new_chip()
-    runner.tick()
-    assert not runner.compiled_program_map
+        runner.ensure_programs_compiled()
+        assert runner.compiled_program_map
+        session.new_chip()
+        runner.tick()
+        assert not runner.compiled_program_map
 
 
 def test_compile_error_is_logged_and_kept():
@@ -128,14 +180,16 @@ def test_compile_error_is_logged_and_kept():
 
 
 def test_remove_script_in_use_is_refused():
-    chip = Chip()
-    script = chip.import_script(Path("examples/Priming.py"))
-    chip.add_program(script)
-    try:
-        chip.remove_script(script)
-        assert False, "expected ValueError"
-    except ValueError:
-        pass
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "Sample.py").write_text(SAMPLE_SCRIPT)
+        chip = Chip()
+        script = chip.import_script(Path(d) / "Sample.py")
+        chip.add_program(script)
+        try:
+            chip.remove_script(script)
+            assert False, "expected ValueError"
+        except ValueError:
+            pass
 
 
 def test_undo_redo_edits():
